@@ -1,71 +1,44 @@
 pipeline {
     agent any
-
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        timeout(time: 10, unit: 'MINUTES')
+    }
+    parameters {
+        string(name: 'IMAGE', defaultValue: '', description: 'Your available container image; required for deployment')
+        string(name: 'KUBE_CONTEXT', defaultValue: '', description: 'Explicit Kubernetes context for deployment')
+        string(name: 'KUBE_NAMESPACE', defaultValue: 'default', description: 'Existing namespace')
+        booleanParam(name: 'DEPLOY_TO_CLUSTER', defaultValue: false, description: 'Apply changes to the explicit cluster context')
+    }
     stages {
-        stage('Clone Repo') {
-            steps {
-                sh 'rm -rf shivarajkonnur297/kubernetes'
-                sh 'git clone shivarajkonnur297.kubernetes'
-            }
+        stage('Checkout') {
+            steps { checkout scm }
         }
-         
-        stage('Install_Docker') {
-            steps {
-                script {
-                    def dockerPath = sh(script: 'which docker', returnStatus: true)
-                    if (dockerPath != 0) {
-                        sh 'apt update'
-                        sh 'apt-get install docker.io -y -q'
-                    } else {
-                        echo 'Docker is already installed'
-                  }
-               }
-            }
-         }        
-
-        stage('Build Image') {
-            steps {
-                sh 'docker build -t your-dockerhub-username/node-app:latest .'
-            }
-        }
-
-        stage('Run Container') {
+        stage('Validate and render') {
             steps {
                 sh '''
-                    #!/bin/bash
-                    docker stop my_project-1 || true
-                    docker rm my_project-1 || true
-                    docker run -d -p 8081:80 --name my_project-1 your-dockerhub-username/node-app:latest
+                    set -eu
+                    git diff --check
+                    test -s deployment.yaml
+                    test -s service.yaml
+                    kubectl version --client
+                    kubectl set image -f deployment.yaml node-app="${IMAGE:-node-app:local}" --local -o yaml > rendered-deployment.yaml
+                    test -s rendered-deployment.yaml
                 '''
             }
         }
-
-        stage('Push Image') {
+        stage('Deploy (opt-in)') {
+            when { expression { return params.DEPLOY_TO_CLUSTER } }
             steps {
-                withCredentials([string(credentialsId: 'dockerhub-cred', variable: 'dockerhub-cred')]) {
-                    sh '''
-                        #!/bin/bash
-                        docker login -u <Dockerhub_username> -p ${dockerhub-cred}
-                        docker push your-dockerhub-username/node-app:latest
-                    '''
-                }
-            }
-        }
-
-        stage('Deploy to K8s Server') {
-            agent {
-                label 'k_master'
-            }
-            steps {
-                script {
-                    try {
-                        sh 'kubectl apply -f deployment.yaml --record=true'
-                        sh 'kubectl apply -f services.yaml'
-                    } catch (error) {
-                        sh 'kubectl create -f deployment.yaml'
-                        sh 'kubectl create -f services.yaml'
-                    }
-                }
+                sh '''
+                    set -eu
+                    test -n "$IMAGE" || { echo "IMAGE is required"; exit 1; }
+                    test -n "$KUBE_CONTEXT" || { echo "KUBE_CONTEXT is required"; exit 1; }
+                    kubectl --context "$KUBE_CONTEXT" --namespace "$KUBE_NAMESPACE" apply --dry-run=server -f rendered-deployment.yaml -f service.yaml
+                    kubectl --context "$KUBE_CONTEXT" --namespace "$KUBE_NAMESPACE" apply -f rendered-deployment.yaml -f service.yaml
+                    kubectl --context "$KUBE_CONTEXT" --namespace "$KUBE_NAMESPACE" rollout status deployment/node-app --timeout=120s
+                '''
             }
         }
     }
